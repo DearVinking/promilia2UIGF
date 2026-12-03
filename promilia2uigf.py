@@ -23,11 +23,12 @@ import sys
 import tempfile
 import time
 import uuid
+import zlib
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 APP_NAME = 'AstrionyxExporter'
-APP_VERSION = '1.0.3'
+APP_VERSION = '1.0.5'
 GAME_KEY = 'azur_promilia'
 EXPECTED_UUID = 'd8decc3a-40c1-32dd-aab7-819e28f0a66d'
 EXPECTED_EXECUTABLE_SUFFIX = '/Library/Containers/io.playcover.PlayCover/Applications/com.manjuu.promilia.ios.app/AzurPromilia'
@@ -658,20 +659,75 @@ class TableBundle:
         return TemplateTable(self.resource, directory[name], key_field=key_field)
 
 
-def resource_version(folder):
+def resource_index(folder):
     manifests = []
     for path in (folder / 'ManifestFiles').glob('00_*.bytes'):
-        match = re.search(r'_(\d+)\.bytes$', path.name)
+        match = re.fullmatch(re.escape('00_' + folder.name + '_') + r'([0-9]+)\.bytes', path.name)
         if match:
-            manifests.append(int(match.group(1)))
+            manifests.append((int(match.group(1)), path))
     if manifests:
-        return str(max(manifests))
+        version, path = max(manifests)
+        with path.open('rb') as source:
+            data = source.read(32 * 1024 * 1024 + 1)
+        if len(data) > 32 * 1024 * 1024:
+            raise ValueError('资源清单超出读取范围：' + str(path))
+        with path.with_suffix('.hash').open('rb') as source:
+            expected_hash = source.read(128).strip()
+        if not re.fullmatch(b'[0-9a-f]{32}', expected_hash) or hashlib.md5(data).hexdigest().encode() != expected_hash:
+            raise ValueError('资源清单校验失败，请等热更新完成后重试：' + str(path))
+        position = 0
+
+        def take(length):
+            nonlocal position
+            if length < 0 or position + length > len(data):
+                raise ValueError('资源清单被截断：' + str(path))
+            start = position
+            position += length
+            return data[start:position]
+
+        def integer():
+            return struct.unpack('<I', take(4))[0]
+
+        def string():
+            length, = struct.unpack('<H', take(2))
+            return take(length).decode('utf-8', 'strict')
+
+        if (integer() != 0x594f4f or string() != '2.3.1' or take(3) != b'\x00\x01\x00'
+                or integer() != 0 or integer() != 3 or string() != 'RawFileBuildPipeline'):
+            raise ValueError('资源清单格式与已核实的客户端不符：' + str(path))
+        if string() != folder.name or string() != str(version):
+            raise ValueError('资源清单的包名或版本与文件名不一致：' + str(path))
+        string()
+        # 客户端的 2.3.1 清单使用定长记录和独立索引，不是 YooAsset 上游的逐字段字符串格式。
+        asset_count = integer()
+        take(asset_count * 24)
+        if integer() != 0:
+            raise ValueError('原始资源清单包含未核实的资产依赖：' + str(path))
+        bundle_count = integer()
+        bundles = []
+        for index in range(bundle_count):
+            size, checksum, bundle_index = struct.unpack_from('<QII', take(56))
+            if size == 0 or bundle_index != index:
+                raise ValueError('资源清单的文件长度或索引无效：' + str(path))
+            bundles.append((size, checksum))
+        if integer() != 0 or integer() != bundle_count:
+            raise ValueError('资源清单的依赖或哈希索引不符：' + str(path))
+        take(bundle_count * 16)
+        if integer() != bundle_count:
+            raise ValueError('资源清单的文件索引数量不符：' + str(path))
+        files = []
+        for _ in range(bundle_count):
+            size, _, checksum = struct.unpack_from('<QII', take(48), 32)
+            files.append((size, checksum))
+        if position != len(data) or collections.Counter(files) != collections.Counter(bundles):
+            raise ValueError('资源清单的文件索引校验失败：' + str(path))
+        return str(version), frozenset(bundles)
     catalog = folder / 'BuildinCatalog.json'
     if catalog.is_file():
         if catalog.stat().st_size > 32 * 1024 * 1024:
             raise ValueError('JSON 文件超出读取范围：' + str(catalog))
         with catalog.open(encoding='utf-8') as source:
-            return str(json.load(source)['PackageVersion'])
+            return str(json.load(source)['PackageVersion']), None
     raise ValueError('资源目录缺少版本依据：' + str(folder))
 
 
@@ -683,8 +739,13 @@ def load_local_mapping(app, home):
         chosen = None
         for root in roots:
             candidates = {'strings': [], 'tables': []}
+            indexes = {}
             for package in ('raw_base_package', 'raw_streaming_package'):
                 folder = root / package
+                if not folder.is_dir():
+                    continue
+                indexes[folder] = resource_index(folder)
+                _, fingerprints = indexes[folder]
                 source = folder / 'BundleFiles' if (folder / 'BundleFiles').is_dir() else folder
                 for path in sorted(source.glob('*.r')):
                     with path.open('rb') as reader:
@@ -694,23 +755,34 @@ def load_local_mapping(app, home):
                     resource = MMapResource(path)
                     try:
                         prefix = resource.read(MMAP_CONTENT_START, 32)
+                        role = None
                         if package == 'raw_base_package' and struct.unpack_from('<II', prefix, 4) == (4120, 4144):
-                            candidates['strings'].append((resource, folder))
-                            stack.enter_context(resource)
-                            resource = None
+                            role = 'strings'
                         elif package == 'raw_streaming_package':
                             count, length = struct.unpack_from('<II', prefix)
                             if 0 < count <= 10000 and 0 < length <= 24 and prefix[8:8 + length].isascii():
-                                candidates['tables'].append((resource, folder))
-                                stack.enter_context(resource)
-                                resource = None
+                                role = 'tables'
+                        if role is None:
+                            continue
+                        if fingerprints is not None:
+                            if not any(size == resource.size for size, _ in fingerprints):
+                                continue
+                            checksum = 0
+                            for offset in range(0, resource.size, MAX_RESOURCE_READ):
+                                block = os.pread(resource.file.fileno(), min(MAX_RESOURCE_READ, resource.size - offset), offset)
+                                checksum = zlib.crc32(block, checksum)
+                            if (resource.size, checksum) not in fingerprints:
+                                continue
+                        candidates[role].append((resource, folder))
+                        stack.enter_context(resource)
+                        resource = None
                     finally:
                         if resource is not None:
                             resource.close()
-            if not any(candidates.values()):
+            if not indexes:
                 continue
             if any(len(values) != 1 for values in candidates.values()):
-                raise ValueError('资源候选不唯一或更新目录尚不完整：' + str(root))
+                raise ValueError('当前资源清单未找到完整且唯一的字符串池和表数据，请等热更新完成后重试：' + str(root))
             chosen = candidates
             break
         if chosen is None:
@@ -718,7 +790,7 @@ def load_local_mapping(app, home):
         string_resource, string_folder = chosen['strings'][0]
         table_resource, table_folder = chosen['tables'][0]
         pool, bundle = VStringPool(string_resource), TableBundle(table_resource)
-        if resource_version(string_folder) != resource_version(table_folder):
+        if indexes[string_folder][0] != indexes[table_folder][0]:
             raise ValueError('表数据和字符串池的资源版本不同，未进行跨版本拼接')
         gacha = bundle.table('gacha', key_field='gachaId')
         if gacha.fields[:2] != ['gachaId', 'gachaType'] or gacha.types[:2] != ['int', 'int']:
@@ -749,6 +821,9 @@ def load_local_mapping(app, home):
                     'name': translated[language_id], 'itemType': label, 'rarity': raw_rarity + 1}
         string_resource.verify()
         table_resource.verify()
+        if any(resource_index(folder) != index for folder, index in indexes.items()):
+            raise ValueError('资源清单在解析期间发生变化，请等热更新结束后重新运行')
+        notice('已核对本机资源版本：' + indexes[string_folder][0], GREEN)
         return {'items': items, 'poolTypes': pool_types}
 
 
@@ -877,7 +952,7 @@ def make_uigf(records, mapping, uid):
     uid.encode('utf-8', 'strict')
     if len(records) > 50000:
         raise ValueError('抽取数量超过项目单次文件导入的 50000 条范围')
-    items, identities, operations_by_second = [], set(), {}
+    items, operations_by_second = [], {}
     missing = set()
     ordered = sorted(records, key=lambda row: (int(row['gachaTime']), int(row['queryGachaType']), int(row['sourceRecordId']), row['rewardIndex']))
     for row in ordered:
@@ -888,13 +963,13 @@ def make_uigf(records, mapping, uid):
         position = decimal(row['rewardIndex'], '原数组位置', 9)
         source_id = str(decimal(row['sourceRecordId'], '原始操作 ID', 9223372036854775807))
         time_key = (pool, second)
-        if time_key in operations_by_second and operations_by_second[time_key] != source_id:
+        previous_source_id, next_position = operations_by_second.get(time_key, (source_id, 0))
+        if previous_source_id != source_id:
             raise ValueError('同池同秒存在多笔操作；当前核实的 ID 槽位方案无法无歧义导出')
-        operations_by_second[time_key] = source_id
+        if position != next_position:
+            raise ValueError('同池同秒的抽取位置必须从 0 开始连续排列，不能缺号或重号')
+        operations_by_second[time_key] = (source_id, position + 1)
         record_id = generate_unique_id(second, pool, position)
-        if record_id in identities:
-            raise ValueError('逐抽 ID 重复或源记录冲突')
-        identities.add(record_id)
         resource_id = decimal(row['itemId'], '物品 ID', 2147483647)
         key = '{}:{}'.format(row['itemType'], resource_id)
         entry = mapping.get(key)
@@ -915,6 +990,8 @@ def make_uigf(records, mapping, uid):
                       'time': moment.strftime('%Y-%m-%d %H:%M:%S')})
     if missing:
         raise ValueError('未取得物品名称或星级映射：' + ', '.join(sorted(missing)))
+    if any(count not in (1, 10) for _, count in operations_by_second.values()):
+        raise ValueError('观测操作不完整；单抽必须包含位置 0，十连必须包含位置 0..9')
     return {'info': {'export_app': APP_NAME, 'export_app_version': APP_VERSION,
                      'export_timestamp': int(time.time()), 'version': 'v4.2'},
             GAME_KEY: [{'uid': uid, 'lang': 'zh-cn', 'timezone': 8, 'list': items}]}
